@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { NotebookPen, Plus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Mic, MicOff, NotebookPen, Plus, Sparkles } from "lucide-react";
 import type { PacienteNota } from "@/lib/types";
 import { CIE10_DENTAL } from "@/lib/cie10-dental";
 
@@ -21,6 +21,79 @@ export function NotasEvolucion({ pacienteId }: { pacienteId: number }) {
   const [guardando, setGuardando] = useState(false);
   const [error, setError] = useState("");
   const [modo, setModo] = useState<"evolucion" | "referencia">("evolucion");
+  const [iaActiva, setIaActiva] = useState(false);
+  const [dictado, setDictado] = useState("");
+  const [procesandoIa, setProcesandoIa] = useState(false);
+  const [avisoIa, setAvisoIa] = useState("");
+  const [escuchando, setEscuchando] = useState(false);
+  const reconocimiento = useRef<{ stop(): void } | null>(null);
+
+  useEffect(() => {
+    fetch("/api/ia/estado")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setIaActiva(d?.activa === true))
+      .catch(() => {});
+    return () => reconocimiento.current?.stop();
+  }, []);
+
+  // Dictado por voz con el reconocimiento del navegador (no sale a ningún
+  // servicio); el texto resultante es lo único que se manda a la IA.
+  function alternarMic() {
+    if (escuchando) {
+      reconocimiento.current?.stop();
+      return;
+    }
+    type Rec = {
+      lang: string;
+      continuous: boolean;
+      interimResults: boolean;
+      onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+      onend: (() => void) | null;
+      onerror: (() => void) | null;
+      start(): void;
+      stop(): void;
+    };
+    const w = window as unknown as { SpeechRecognition?: new () => Rec; webkitSpeechRecognition?: new () => Rec };
+    const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Ctor) {
+      setAvisoIa("Este navegador no dicta por voz; usa el micrófono del teclado.");
+      return;
+    }
+    const r = new Ctor();
+    r.lang = "es-MX";
+    r.continuous = true;
+    r.interimResults = false;
+    r.onresult = (e) => {
+      let nuevo = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) nuevo += e.results[i][0].transcript + ". ";
+      if (nuevo) setDictado((t) => (t ? t + " " : "") + nuevo);
+    };
+    r.onend = () => setEscuchando(false);
+    r.onerror = () => setEscuchando(false);
+    reconocimiento.current = r;
+    r.start();
+    setEscuchando(true);
+  }
+
+  async function llenarConIa() {
+    if (dictado.trim().length < 10 || procesandoIa) return;
+    reconocimiento.current?.stop();
+    setProcesandoIa(true);
+    setAvisoIa("");
+    const r = await fetch("/api/ia/nota-evolucion", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dictado: dictado.trim() }),
+    }).catch(() => null);
+    const d = r ? await r.json().catch(() => ({})) : {};
+    setProcesandoIa(false);
+    if (!r?.ok || !d.nota) {
+      setAvisoIa(d.error ?? "La IA no respondió. Intenta de nuevo.");
+      return;
+    }
+    setF((p) => ({ ...p, ...d.nota }));
+    setAvisoIa("Listo. Revisa los campos antes de guardar: la IA puede equivocarse.");
+  }
 
   async function cargar() {
     const r = await fetch(`/api/pacientes/${pacienteId}/notas`).catch(() => null);
@@ -76,6 +149,8 @@ export function NotasEvolucion({ pacienteId }: { pacienteId: number }) {
       return;
     }
     setF(VACIA);
+    setDictado("");
+    setAvisoIa("");
     setAbierta(false);
     await cargar();
   }
@@ -109,6 +184,8 @@ export function NotasEvolucion({ pacienteId }: { pacienteId: number }) {
       return;
     }
     setF(VACIA);
+    setDictado("");
+    setAvisoIa("");
     setAbierta(false);
     await cargar();
   }
@@ -178,6 +255,41 @@ export function NotasEvolucion({ pacienteId }: { pacienteId: number }) {
                 <input value={f.motivo} onChange={(e) => set("motivo", e.target.value)} className={campo} />
               </div>
             </>
+          )}
+          {modo === "evolucion" && iaActiva && (
+            <div className="space-y-2 rounded-xl border border-[#DDC2E0] bg-[#F6EEF7] p-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-[#7A4D8A]">
+                <Sparkles size={13} /> Dictar la consulta
+              </div>
+              <textarea
+                rows={3}
+                value={dictado}
+                onChange={(e) => setDictado(e.target.value)}
+                placeholder="Ej.: Paciente refiere dolor en el 36 desde hace 3 días. TA 120/80. Caries profunda en el 36, se hizo resina. Pronóstico bueno. Ibuprofeno si hay dolor."
+                className={campo}
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={alternarMic}
+                  className={`flex items-center gap-1.5 rounded-full px-3 py-2 text-[12px] font-semibold ${
+                    escuchando ? "bg-[#C81E3A] text-white" : "border border-[#DDC2E0] bg-white text-[#7A4D8A]"
+                  }`}
+                >
+                  {escuchando ? <MicOff size={14} /> : <Mic size={14} />} {escuchando ? "Detener" : "Dictar"}
+                </button>
+                <button
+                  type="button"
+                  onClick={llenarConIa}
+                  disabled={dictado.trim().length < 10 || procesandoIa}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-[#7A4D8A] py-2 text-[12px] font-semibold text-white disabled:opacity-50"
+                >
+                  <Sparkles size={14} /> {procesandoIa ? "Acomodando…" : "Llenar la nota con IA"}
+                </button>
+              </div>
+              {avisoIa && <p className="text-[11px] text-[#7A4D8A]">{avisoIa}</p>}
+              <p className="text-[10px] text-[#a49c8a]">Solo se envía este texto, sin nombre ni datos del paciente.</p>
+            </div>
           )}
           {modo === "evolucion" && (
           <div className="grid grid-cols-3 gap-2">
